@@ -1,3 +1,42 @@
+# thumbfast – fork with instant YouTube thumbnails
+
+This is a fork of [po5/thumbfast](https://github.com/po5/thumbfast) with one addition: much faster thumbnails for YouTube videos on Linux. Everything else is the same as upstream.
+
+## What's different
+
+With stock thumbfast, every YouTube thumbnail means the hidden mpv instance seeking in the stream you're watching (often 4K) and decoding a frame, so it takes a while to appear. This fork does it in two steps:
+
+1. **Storyboard tile, right away.** YouTube's own preview images (the ones youtube.com shows on its seek bar) are downloaded once when the video loads, about 1–2 MB per video, ready 1–2 s after loading. Hovering shows the nearest tile instantly.
+2. **Sharp frame, ~0.3–0.6 s later.** The tile is replaced with the exact frame, decoded from a ~720p video-only format instead of the 4K stream.
+
+It uses the yt-dlp output mpv already has (`user-data/mpv/ytdl/json-subprocess-result`), so yt-dlp is not run a second time. Storyboard sheets are converted by mpv itself, no curl or ffmpeg needed. Temporary files go to `~/.cache/mpv/thumbfast-storyboards/` and `/tmp/thumbfast<pid>.yt/` and are removed when mpv closes.
+
+A side effect: it doesn't hit the "cannot create mpv subprocess" error that stock thumbfast gets on mpv 0.42 for videos with many dubbed audio tracks ([#154](https://github.com/po5/thumbfast/issues/154)).
+
+Local files, live streams and other sites without storyboards work exactly like upstream.
+
+## Requirements
+
+- Linux (on Windows and macOS the fork falls back to stock thumbfast)
+- mpv 0.42 or newer and yt-dlp
+- a UI with thumbfast support, e.g. [uosc](https://github.com/tomasklaen/uosc)
+
+The YouTube part works with the default `network=no`.
+
+## Installation
+
+Same as upstream: put `thumbfast.lua` in your mpv `scripts` folder. To turn the YouTube part off, set `storyboard=no` in `script-opts/thumbfast.conf`.
+
+## Status
+
+Experimental, tested on Arch-based Linux with uosc and mpv 0.42. Based on upstream commit [330d25f](https://github.com/po5/thumbfast/commit/330d25ff55c749046051370a2afe5cd045e8f9fe).
+
+po5 is working on built-in support for web thumbnails in [#147](https://github.com/po5/thumbfast/pull/147). When that lands, this fork probably won't be needed. All credit for thumbfast goes to po5. License: MPL-2.0, same as the original.
+
+---
+
+*Original README below.*
+
 # thumbfast
 High-performance on-the-fly thumbnailer for mpv.
 
