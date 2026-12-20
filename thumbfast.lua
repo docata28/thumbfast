@@ -3,6 +3,9 @@
 -- High-performance on-the-fly thumbnailer
 --
 -- Built for easy integration in third-party UIs.
+--
+-- Fork: instant YouTube thumbnails (storyboard tile first, then a sharp ~720p frame).
+-- See the "YouTube storyboards + sharp frames" section. Linux only for now.
 
 --[[
 This Source Code Form is subject to the terms of the Mozilla Public
@@ -51,7 +54,10 @@ local options = {
     direct_io = false,
 
     -- Custom path to the mpv executable
-    mpv_path = "mpv"
+    mpv_path = "mpv",
+
+    -- Fork: YouTube storyboard tiles + sharp ~720p frames (needs mpv 0.42+, yt-dlp)
+    storyboard = true
 }
 
 mp.utils = require "mp.utils"
@@ -396,6 +402,8 @@ end
 
 local info_timer = nil
 
+local yt = {} -- fork: filled in by the "YouTube storyboards + sharp frames" section below
+
 local function info(w, h)
     local rotate = properties["video-params"] and properties["video-params"]["rotate"]
     local image = properties["current-tracks/video"] and properties["current-tracks/video"]["image"]
@@ -408,7 +416,7 @@ local function info(w, h)
     disabled = (w or 0) == 0 or (h or 0) == 0 or
         has_vid == 0 or
         is_pipe or
-        (properties["demuxer-via-network"] and not options.network) or
+        (properties["demuxer-via-network"] and not options.network and not yt.handles()) or
         (albumart and not options.audio) or
         (image and not albumart) or
         force_disabled
@@ -438,10 +446,471 @@ local function remove_thumbnail_files()
     os.remove(options.thumbnail..".bgra")
 end
 
+
+--------------------------------------------------------------------------------
+-- YouTube storyboards + sharp frames (fork addition, Linux)
+--
+-- For videos opened through mpv's ytdl_hook (YouTube and other sites where
+-- yt-dlp reports storyboards), thumbnails are shown in two steps:
+--   1. Storyboard tile, immediately: yt-dlp "sbN" sheets are downloaded and
+--      converted to raw BGRA right after the file loads (short mpv processes,
+--      a few in parallel), then the matching tile is drawn with overlay-add
+--      (offset/stride into the sheet, scaled with dw/dh).
+--   2. Sharp frame, ~0.3-0.6 s later: a hidden mpv process opens a ~720p
+--      video-only format (not the 4K stream being played) and saves the frame
+--      for the hovered position, tagged with a request number, so a late frame
+--      from an older position is never shown.
+-- The data comes from user-data/mpv/ytdl/json-subprocess-result (mpv 0.42+),
+-- so there is no extra yt-dlp call. Without it, stock thumbfast is used.
+-- Option: storyboard=no in script-opts/thumbfast.conf turns this off.
+-- Linux only: on Windows and macOS stock thumbfast is used for web videos.
+-- (the `yt` table is declared above info(), which already uses yt.handles())
+--------------------------------------------------------------------------------
+do
+    local utils = mp.utils
+    local st = nil            -- state of the current file
+    local file_counter = 0    -- separate subdirectory per loaded file
+    local cur_w, cur_h = nil, nil
+    local poll_timer = nil
+    local pid = tostring(utils.getpid())
+    local has_proc = utils.file_info("/proc/self") ~= nil
+    local cache_root = mp.command_native({"expand-path", "~~cache/thumbfast-storyboards"})
+    local tmp_root = options.socket .. ".yt"
+    local helper_path = options.socket .. ".yt.lua"
+    local helper_written = false
+    local MAX_SHEET_JOBS = 6
+
+    -- runs inside the hidden mpv process that makes the sharp frames
+    local helper_script = [==[
+local utils = require "mp.utils"
+local dir = mp.get_opt("thumbfast_yt-dir")
+local ppid = mp.get_opt("thumbfast_yt-ppid")
+if not dir then return end
+local req_file = dir .. "/request"
+local ready, busy, busy_since = false, false, 0
+local doing, done, last_file = nil, nil, nil
+
+local function read_req()
+    local f = io.open(req_file, "r")
+    if not f then return nil end
+    local line = f:read("*l")
+    f:close()
+    if line == "quit" then return "quit" end
+    local n, t = (line or ""):match("^(%d+) ([%d%.]+)$")
+    if n then return tonumber(n), tonumber(t) end
+end
+
+local function save(n)
+    local r = mp.command_native({"screenshot-raw", "video", "bgra"})
+    if not r or not r.data or not r.w then return end
+    local data, row = r.data, r.w * 4
+    if r.stride ~= row then
+        local parts = {}
+        for y = 0, r.h - 1 do parts[#parts + 1] = data:sub(y * r.stride + 1, y * r.stride + row) end
+        data = table.concat(parts)
+    end
+    local name = dir .. "/frame-" .. n .. ".bgra"
+    local f = io.open(name .. ".tmp", "wb")
+    if not f then return end
+    f:write(data)
+    f:close()
+    os.rename(name .. ".tmp", name)
+    if last_file and last_file ~= name then os.remove(last_file) end
+    last_file = name
+end
+
+local function check()
+    if not ready then return end
+    if busy then
+        if mp.get_time() - busy_since < 5 then return end
+        busy = false
+    end
+    local n, t = read_req()
+    if n == "quit" then mp.command("quit") return end
+    if not n or n == done then return end
+    doing, busy, busy_since = n, true, mp.get_time()
+    mp.commandv("seek", t, "absolute+keyframes")
+end
+
+mp.register_event("playback-restart", function()
+    if not ready then ready = true; check(); return end
+    if not busy then return end
+    busy, done = false, doing
+    if read_req() == doing then save(doing) end
+    check()
+end)
+mp.add_periodic_timer(0.02, check)
+if ppid and utils.file_info("/proc/self") then
+    mp.add_periodic_timer(2, function()
+        if not utils.file_info("/proc/" .. ppid) then mp.command("quit") end
+    end)
+end
+]==]
+
+    -- ------------------------------------------------------------ files
+
+    local function rm_tree(dir)
+        if not dir then return end
+        for _, d in ipairs(utils.readdir(dir, "dirs") or {}) do rm_tree(dir .. "/" .. d) end
+        for _, f in ipairs(utils.readdir(dir, "files") or {}) do os.remove(dir .. "/" .. f) end
+        os.remove(dir)
+    end
+
+    local function sweep_stale()
+        if not has_proc then return end
+        for _, d in ipairs(utils.readdir(cache_root, "dirs") or {}) do
+            if d:match("^%d+$") and d ~= pid and not utils.file_info("/proc/" .. d) then
+                rm_tree(cache_root .. "/" .. d)
+            end
+        end
+        local tmp_dir = tmp_root:match("^(.*)/[^/]*$")
+        local base = tmp_root:match("([^/]*)$"):gsub("%d+%.yt$", "")
+        for _, d in ipairs(utils.readdir(tmp_dir, "dirs") or {}) do
+            local other = d:match("^" .. base:gsub("%p", "%%%0") .. "(%d+)%.yt$")
+            if other and other ~= pid and not utils.file_info("/proc/" .. other) then
+                rm_tree(tmp_dir .. "/" .. d)
+                os.remove(tmp_dir .. "/" .. base .. other .. ".yt.lua")
+            end
+        end
+    end
+
+    local function write_atomic(path, text)
+        local f = io.open(path .. ".tmp", "w")
+        if not f then return false end
+        f:write(text)
+        f:close()
+        return os.rename(path .. ".tmp", path)
+    end
+
+    local function mkdirs(...)
+        local args = {"mkdir", "-p"}
+        for _, d in ipairs({...}) do args[#args + 1] = d end
+        mp.command_native({name = "subprocess", playback_only = false, args = args})
+    end
+
+    -- ------------------------------------------------------------ yt-dlp data
+
+    local function pick_storyboard(formats)
+        local best = nil
+        for _, f in ipairs(formats) do
+            if (f.format_id or ""):match("^sb") and f.fragments and #f.fragments > 0
+                    and f.width and f.height and f.rows and f.columns and (f.fps or 0) > 0 then
+                if not best or f.width > best.width then best = f end
+            end
+        end
+        if not best then return nil end
+        local frags, ok = {}, true
+        for _, fr in ipairs(best.fragments) do
+            if not fr.url then ok = false break end
+            frags[#frags + 1] = {url = fr.url, duration = fr.duration}
+        end
+        if not ok then return nil end
+        return {tw = best.width, th = best.height, rows = best.rows, cols = best.columns,
+                fps = best.fps, fragments = frags}
+    end
+
+    -- video-only https format closest to 720p (short side), SDR only
+    local function pick_sharp(formats)
+        local best, best_key = nil, nil
+        for _, f in ipairs(formats) do
+            local vc = f.vcodec or "none"
+            if vc ~= "none" and (f.acodec == nil or f.acodec == "none") and f.protocol == "https"
+                    and f.url and not f.fragments and (f.dynamic_range == nil or f.dynamic_range == "SDR")
+                    and f.width and f.height then
+                local short = math.min(f.width, f.height)
+                if short >= 360 then
+                    local codec = vc:match("^av01") and 0 or ((vc:match("^vp0?9") and 1) or 2)
+                    local key = math.abs(short - 720) * 10 + codec
+                    if not best_key or key < best_key then best, best_key = f, key end
+                end
+            end
+        end
+        if not best then return nil end
+        return {url = best.url, format_id = best.format_id,
+                user_agent = best.http_headers and best.http_headers["User-Agent"]}
+    end
+
+    local function read_ytdl_data(path)
+        if not path or not (path:match("^https?://") or path:match("^ytdl://")) then return nil end
+        local r = mp.get_property_native("user-data/mpv/ytdl/json-subprocess-result")
+        if type(r) ~= "table" or type(r.stdout) ~= "string" or r.stdout == "" then return nil end
+        local d = utils.parse_json(r.stdout)
+        if type(d) ~= "table" or not d.id or not d.formats then return nil end
+        -- the property is kept from the previous file: make sure it is this video
+        if not path:find(d.id, 1, true) then return nil end
+        local data = {id = d.id, sb = pick_storyboard(d.formats), sharp = pick_sharp(d.formats)}
+        if not data.sb and not data.sharp then return nil end
+        return data
+    end
+
+    -- ------------------------------------------------------------ drawing
+
+    local function draw(s)
+        local d = s.last
+        if not d or not s.x or not s.w then return end
+        mp.command_native_async({"overlay-add", options.overlay_id, s.x, s.y, d.file, d.offset,
+                                 "bgra", d.w, d.h, d.stride, s.w, s.h}, function() end)
+    end
+
+    local function sheet_index(s, t)
+        local k = #s.sb_start
+        for i = 2, #s.sb_start do
+            if t < s.sb_start[i] then k = i - 1 break end
+        end
+        return k
+    end
+
+    local function draw_tile(s, t)
+        local sb = s.sb
+        if not sb or not s.w then return false end
+        local k = sheet_index(s, t)
+        local file = s.cache .. "/sheet-" .. k .. ".bgra"
+        if not utils.file_info(file) then return false end
+        local per_sheet = sb.rows * sb.cols
+        local len = sb.fragments[k].duration or (per_sheet / sb.fps)
+        local tiles = math.max(1, math.min(per_sheet, math.ceil(len * sb.fps - 1e-6)))
+        local i = math.max(0, math.min(tiles - 1, math.floor((t - s.sb_start[k]) * sb.fps)))
+        local col, row = i % sb.cols, math.floor(i / sb.cols)
+        s.last = {file = file, offset = (row * sb.th * s.sheet_w + col * sb.tw) * 4,
+                  w = sb.tw, h = sb.th, stride = s.sheet_w * 4}
+        s.shown, s.shown_time = "tile", t
+        draw(s)
+        return true
+    end
+
+    -- ------------------------------------------------------------ storyboard sheets
+
+    local function start_sheets(s)
+        local sb = s.sb
+        s.sheet_w, s.sheet_h = sb.cols * sb.tw, sb.rows * sb.th
+        s.sb_start = {}
+        local t = 0
+        for i, fr in ipairs(sb.fragments) do
+            s.sb_start[i] = t
+            t = t + (fr.duration or (sb.rows * sb.cols / sb.fps))
+        end
+        -- sheets nearest to the current position first
+        local pos = mp.get_property_number("time-pos", 0)
+        local here = 1
+        for i = 2, #s.sb_start do if pos >= s.sb_start[i] then here = i end end
+        local queue = {}
+        for i = 1, #sb.fragments do queue[#queue + 1] = i end
+        table.sort(queue, function(a, b)
+            local da, db = math.abs(a - here), math.abs(b - here)
+            if da == db then return a < b end
+            return da < db
+        end)
+        local vf = string.format("--vf=lavfi=[format=bgra,crop=w=min(iw\\,%d):h=min(ih\\,%d):x=0:y=0,"
+                                 .. "pad=w=%d:h=%d:x=0:y=0]", s.sheet_w, s.sheet_h, s.sheet_w, s.sheet_h)
+        local expected = s.sheet_w * s.sheet_h * 4
+        local next_job, running, started = 1, 0, mp.get_time()
+        s.sheet_jobs = {}
+        local function launch()
+            while running < MAX_SHEET_JOBS and next_job <= #queue and not s.stopped do
+                local k = queue[next_job]
+                next_job = next_job + 1
+                running = running + 1
+                local out = s.cache .. "/sheet-" .. k .. ".bgra"
+                local job
+                job = mp.command_native_async({name = "subprocess", playback_only = false,
+                    args = {options.mpv_path, "--no-config", "--really-quiet", "--no-terminal",
+                            "--ytdl=no", "--load-scripts=no", "--no-audio", "--frames=1", vf,
+                            "--of=rawvideo", "--ovc=rawvideo", "--o=" .. out .. ".tmp",
+                            "--", sb.fragments[k].url}},
+                    function()
+                        running = running - 1
+                        s.sheet_jobs[job] = nil
+                        if s.stopped then return end
+                        local fi = utils.file_info(out .. ".tmp")
+                        if fi and fi.size == expected then
+                            os.rename(out .. ".tmp", out)
+                            s.sheets_ready = (s.sheets_ready or 0) + 1
+                            -- the cursor may be waiting on this sheet
+                            if st == s and s.showing and s.shown ~= "frame" and s.req_time
+                                    and sheet_index(s, s.req_time) == k then
+                                draw_tile(s, s.req_time)
+                            end
+                        else
+                            os.remove(out .. ".tmp")
+                            mp.msg.warn("storyboard sheet " .. k .. " failed")
+                        end
+                        if next_job > #queue and running == 0 then
+                            mp.msg.verbose(string.format("storyboards: %d/%d sheets in %.2f s",
+                                s.sheets_ready or 0, #queue, mp.get_time() - started))
+                        end
+                        launch()
+                    end)
+                s.sheet_jobs[job] = true
+            end
+        end
+        launch()
+    end
+
+    -- ------------------------------------------------------------ sharp frames
+
+    local function start_proc(s)
+        if s.proc or s.stopped or not s.sharp or not cur_w then return end
+        if not helper_written then
+            helper_written = write_atomic(helper_path, helper_script)
+            if not helper_written then return end
+        end
+        s.w, s.h = cur_w, cur_h
+        os.remove(s.tmp .. "/request")
+        local args = {
+            options.mpv_path, "--no-config", "--msg-level=all=no", "--really-quiet", "--no-terminal",
+            "--idle", "--pause", "--keep-open=always", "--load-scripts=no", "--osc=no", "--ytdl=no",
+            "--load-stats-overlay=no", "--load-console=no", "--load-auto-profiles=no",
+            "--input-default-bindings=no", "--media-controls=no",
+            "--vo=null", "--no-audio", "--no-sub", "--hwdec=no", "--hr-seek=no",
+            "--vd-lavc-threads=4", "--demuxer-readahead-secs=0", "--demuxer-max-bytes=128KiB",
+            "--vf=scale=w=" .. s.w .. ":h=" .. s.h .. ":force_original_aspect_ratio=decrease,pad=w="
+                .. s.w .. ":h=" .. s.h .. ":x=-1:y=-1,format=bgra",
+            "--start=" .. (mp.get_property_number("time-pos") or 0),
+            "--script=" .. helper_path,
+            "--script-opts=thumbfast_yt-dir=" .. s.tmp .. ",thumbfast_yt-ppid=" .. pid,
+        }
+        if s.sharp.user_agent then args[#args + 1] = "--user-agent=" .. s.sharp.user_agent end
+        args[#args + 1] = "--"
+        args[#args + 1] = s.sharp.url
+        s.proc = mp.command_native_async({name = "subprocess", args = args, playback_only = false},
+            function(_, res)
+                if st == s then
+                    s.proc = nil
+                    if not s.stopped then
+                        mp.msg.warn("sharp frame process exited (" .. tostring(res and res.status) .. ")")
+                    end
+                end
+            end)
+        mp.msg.verbose("sharp frames from format " .. tostring(s.sharp.format_id))
+    end
+
+    local function stop_proc(s)
+        if s.tmp then write_atomic(s.tmp .. "/request", "quit\n") end
+        if s.proc then mp.abort_async_command(s.proc); s.proc = nil end
+    end
+
+    local function request(s, t)
+        s.seq = (s.seq or 0) + 1
+        s.req_time, s.req_at = t, mp.get_time()
+        write_atomic(s.tmp .. "/request", string.format("%d %.3f\n", s.seq, t))
+        if not s.proc then start_proc(s) end
+    end
+
+    local function poll()
+        local s = st
+        if not s or not s.showing or not s.seq or s.frame_seq == s.seq or not s.w then return end
+        local file = s.tmp .. "/frame-" .. s.seq .. ".bgra"
+        local fi = utils.file_info(file)
+        if not fi or fi.size ~= s.w * s.h * 4 then return end
+        s.frame_seq = s.seq
+        s.last = {file = file, offset = 0, w = s.w, h = s.h, stride = s.w * 4}
+        s.shown, s.shown_time = "frame", s.req_time
+        draw(s)
+        mp.msg.debug(string.format("sharp frame %.1f s after %d ms", s.req_time,
+            math.floor((mp.get_time() - s.req_at) * 1000)))
+    end
+
+    -- ------------------------------------------------------------ hooks used by thumbfast
+
+    function yt.handles()
+        return st ~= nil
+    end
+
+    function yt.stop()
+        if poll_timer then poll_timer:kill() end
+        local s = st
+        st = nil
+        if not s then return end
+        s.stopped = true
+        stop_proc(s)
+        for job in pairs(s.sheet_jobs or {}) do mp.abort_async_command(job) end
+        rm_tree(s.tmp)
+        rm_tree(s.cache)
+    end
+
+    function yt.file_load(path, w, h)
+        yt.stop()
+        cur_w, cur_h = w, h
+        -- tested on Linux only; elsewhere stock thumbfast handles web videos as before
+        if not options.storyboard or os_name ~= "linux" then return end
+        local data = read_ytdl_data(path)
+        if not data then return end
+        file_counter = file_counter + 1
+        local s = {id = data.id, sb = data.sb, sharp = data.sharp,
+                   tmp = tmp_root .. "/" .. file_counter,
+                   cache = cache_root .. "/" .. pid .. "/" .. file_counter}
+        st = s
+        mkdirs(s.tmp, s.cache)
+        mp.msg.verbose(string.format("YouTube thumbnails for %s: storyboard %s, sharp %s", s.id,
+            s.sb and (s.sb.tw .. "x" .. s.sb.th) or "none", s.sharp and s.sharp.format_id or "none"))
+        if s.sb then start_sheets(s) end
+        -- start the frame process once the thumbnail size has settled after load
+        -- (watch_changes usually calls yt.dims right away); the first hover starts it anyway
+        mp.add_timeout(0.5, function()
+            if st == s then start_proc(s) end
+        end)
+    end
+
+    function yt.dims(w, h)
+        cur_w, cur_h = w, h
+        local s = st
+        if not s or not w then return end
+        if s.proc and (s.w ~= w or s.h ~= h) then
+            stop_proc(s)
+            s.frame_seq = nil
+        end
+        if not s.proc then
+            s.w, s.h = w, h
+        end
+    end
+
+    function yt.thumb(time, x, y)
+        local s = st
+        if not s or x == nil or not cur_w then return end
+        s.w, s.h = s.w or cur_w, s.h or cur_h
+        local moved = (s.x ~= x or s.y ~= y)
+        s.x, s.y = x, y
+        s.showing = true
+        if not poll_timer then poll_timer = mp.add_periodic_timer(1 / 60, poll) end
+        if not poll_timer:is_enabled() then poll_timer:resume() end
+        if time ~= s.req_time then
+            -- keep a sharp frame from almost the same spot instead of a blurrier tile
+            local near = s.shown == "frame" and s.shown_time and math.abs(s.shown_time - time) < 3
+            if near then
+                draw(s)
+            elseif not draw_tile(s, time) and moved then
+                draw(s)
+            end
+            if s.sharp then request(s, time) else s.req_time = time end
+        elseif moved then
+            draw(s)
+        end
+    end
+
+    function yt.clear()
+        if poll_timer then poll_timer:kill() end
+        local s = st
+        if not s then return end
+        s.showing = false
+        s.shown, s.last, s.req_time = nil, nil, nil
+        s.x, s.y = nil, nil
+    end
+
+    function yt.shutdown()
+        yt.stop()
+        os.remove(tmp_root)
+        os.remove(cache_root .. "/" .. pid)
+        os.remove(helper_path)
+    end
+
+    sweep_stale()
+end
+
 local activity_timer
 
 local function spawn(time)
     if disabled then return end
+    if yt.handles() then return end -- fork: YouTube handled by yt
 
     local path = properties["path"]
     if path == nil then return end
@@ -720,6 +1189,7 @@ end)
 file_timer:kill()
 
 local function clear()
+    yt.clear() -- fork
     file_timer:kill()
     seek_timer:kill()
     if options.quit_after_inactivity > 0 then
@@ -768,6 +1238,14 @@ local function thumb(time, r_x, r_y, script)
     end
 
     script_name = script
+
+    -- fork: YouTube storyboards + sharp frames
+    if yt.handles() and x ~= nil then
+        show_thumbnail = true
+        yt.thumb(time, x, y)
+        return
+    end
+
     if last_x ~= x or last_y ~= y or not show_thumbnail then
         show_thumbnail = true
         last_x, last_y = x, y
@@ -809,6 +1287,7 @@ local function watch_changes()
     if resized then
         last_rotate = rotate
         info(effective_w, effective_h)
+        yt.dims(effective_w, effective_h) -- fork
     elseif last_has_vid ~= has_vid and has_vid ~= 0 then
         info(effective_w, effective_h)
     end
@@ -908,10 +1387,12 @@ local function file_load()
     end
 
     calc_dimensions()
+    yt.file_load(mp.get_property("path"), effective_w, effective_h) -- fork
     info(effective_w, effective_h)
 end
 
 local function shutdown()
+    yt.shutdown() -- fork
     run("quit")
     remove_thumbnail_files()
     if os_name ~= "windows" then
