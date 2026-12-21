@@ -107,6 +107,9 @@ def run(mode, tmp):
         print(f"  {'ok  ' if gone else 'FAIL'}  temporary files removed after quitting")
         if not gone:
             errors.append("temporary files left behind")
+            for d in (tmp_root, res.get("cache_dir", "")):
+                for base, dirs, names in os.walk(d):
+                    print(f"          left: {base} dirs={dirs} files={names}")
         no_helpers = wait_until(15, lambda: not helpers_of(tmp_root))
         print(f"  {'ok  ' if no_helpers else 'FAIL'}  no helper mpv process left behind")
         if not no_helpers:

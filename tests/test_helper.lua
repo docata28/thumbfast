@@ -92,7 +92,8 @@ mp.register_event("file-loaded", function()
     wait_for(5, function() return info and info.width and info.width > 0 and info end, function(i)
         step("thumbfast is active", i ~= nil and not i.disabled, i)
         if not i then return finish() end
-        local frame_size = i.width * i.height * 4
+        -- the size can still change right after loading: always use the latest one
+        local function frame_size() return info.width * info.height * 4 end
         -- 1) storyboard sheets are converted right after loading
         wait_for(20, function()
             local ok = 0
@@ -107,16 +108,16 @@ mp.register_event("file-loaded", function()
             mp.commandv("script-message-to", "thumbfast", "thumb", "5", "100", "100")
             wait_for(20, function()
                 for _, f in ipairs(files(tmp_root .. "/1", "^frame%-1%.bgra$")) do
-                    if f.size == frame_size then return true end
+                    if f.size == frame_size() then return true end
                 end
             end, function(v1, t1)
                 step("sharp frame for the 1st position", v1 == true,
-                     {seconds = t1, expected_size = frame_size, files = files(tmp_root .. "/1", ".")})
+                     {seconds = t1, expected_size = frame_size(), files = files(tmp_root .. "/1", ".")})
                 -- 3) hover at 15 s: the request file is replaced, a new frame follows
                 mp.commandv("script-message-to", "thumbfast", "thumb", "15", "120", "100")
                 wait_for(20, function()
                     for _, f in ipairs(files(tmp_root .. "/1", "^frame%-2%.bgra$")) do
-                        if f.size == frame_size then return true end
+                        if f.size == frame_size() then return true end
                     end
                 end, function(v2, t2)
                     step("sharp frame for the 2nd position", v2 == true,

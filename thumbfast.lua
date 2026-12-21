@@ -569,7 +569,13 @@ end
     -- ------------------------------------------------------------ files
 
     local function rm_tree(dir)
-        if not dir then return end
+        if not dir or not utils.file_info(dir) then return end
+        if is_windows then
+            -- os.remove() cannot delete folders on Windows
+            mp.command_native({name = "subprocess", playback_only = false,
+                               args = {"cmd", "/d", "/c", "rmdir", "/s", "/q", (dir:gsub("/", "\\"))}})
+            return
+        end
         for _, d in ipairs(utils.readdir(dir, "dirs") or {}) do rm_tree(dir .. "/" .. d) end
         for _, f in ipairs(utils.readdir(dir, "files") or {}) do os.remove(dir .. "/" .. f) end
         os.remove(dir)
@@ -959,9 +965,8 @@ end
     function yt.shutdown()
         yt.stop()
         if alive_timer then alive_timer:kill() end
-        os.remove(alive_path)
-        os.remove(tmp_root)
-        os.remove(cache_root .. "/" .. pid)
+        rm_tree(tmp_root)
+        rm_tree(cache_root .. "/" .. pid)
         os.remove(helper_path)
     end
 
