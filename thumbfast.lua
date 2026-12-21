@@ -463,7 +463,8 @@ end
 -- The data comes from user-data/mpv/ytdl/json-subprocess-result (mpv 0.42+),
 -- so there is no extra yt-dlp call. Without it, stock thumbfast is used.
 -- Option: storyboard=no in script-opts/thumbfast.conf turns this off.
--- Linux only: on Windows and macOS stock thumbfast is used for web videos.
+-- Works on Linux, Windows and macOS (helper processes use the same mpv as
+-- thumbfast itself; temporary files go to /tmp or %TEMP%).
 -- (the `yt` table is declared above info(), which already uses yt.handles())
 --------------------------------------------------------------------------------
 do
@@ -473,10 +474,20 @@ do
     local cur_w, cur_h = nil, nil
     local poll_timer = nil
     local pid = tostring(utils.getpid())
+    local is_windows = os_name == "windows"
+    -- Linux: process liveness from /proc; elsewhere a heartbeat file ("alive")
     local has_proc = utils.file_info("/proc/self") ~= nil
+    local tmp_dir = is_windows and (os.getenv("TEMP") or os.getenv("TMP") or ".") or "/tmp"
     local cache_root = mp.command_native({"expand-path", "~~cache/thumbfast-storyboards"})
-    local tmp_root = options.socket .. ".yt"
-    local helper_path = options.socket .. ".yt.lua"
+    -- without a config directory (e.g. --no-config) ~~cache is not resolved
+    if not (cache_root:match("^/") or cache_root:match("^%a:[/\\]") or cache_root:match("^[/\\][/\\]")) then
+        cache_root = tmp_dir .. "/thumbfast-storyboards"
+    end
+    local tmp_root = tmp_dir .. "/thumbfast" .. pid .. ".yt"
+    local helper_path = tmp_dir .. "/thumbfast" .. pid .. ".yt.lua"
+    local alive_path = tmp_root .. "/alive"
+    local alive_timer = nil
+    local ALIVE_EVERY, ALIVE_STALE = 5, 60   -- seconds
     local helper_written = false
     local MAX_SHEET_JOBS = 6
 
@@ -485,6 +496,7 @@ do
 local utils = require "mp.utils"
 local dir = mp.get_opt("thumbfast_yt-dir")
 local ppid = mp.get_opt("thumbfast_yt-ppid")
+local alive = mp.get_opt("thumbfast_yt-alive")
 if not dir then return end
 local req_file = dir .. "/request"
 local ready, busy, busy_since = false, false, 0
@@ -514,6 +526,7 @@ local function save(n)
     if not f then return end
     f:write(data)
     f:close()
+    os.remove(name)
     os.rename(name .. ".tmp", name)
     if last_file and last_file ~= name then os.remove(last_file) end
     last_file = name
@@ -540,9 +553,15 @@ mp.register_event("playback-restart", function()
     check()
 end)
 mp.add_periodic_timer(0.02, check)
+-- quit when the main mpv is gone (e.g. after a crash)
 if ppid and utils.file_info("/proc/self") then
     mp.add_periodic_timer(2, function()
         if not utils.file_info("/proc/" .. ppid) then mp.command("quit") end
+    end)
+elseif alive then
+    mp.add_periodic_timer(5, function()
+        local fi = utils.file_info(alive)
+        if not fi or os.time() - fi.mtime > 20 then mp.command("quit") end
     end)
 end
 ]==]
@@ -556,20 +575,24 @@ end
         os.remove(dir)
     end
 
+    -- is the mpv with this pid still running? (files of dead instances are removed)
+    local function running(other)
+        if has_proc then return utils.file_info("/proc/" .. other) ~= nil end
+        local fi = utils.file_info(tmp_dir .. "/thumbfast" .. other .. ".yt/alive")
+        return fi ~= nil and os.time() - fi.mtime < ALIVE_STALE
+    end
+
     local function sweep_stale()
-        if not has_proc then return end
         for _, d in ipairs(utils.readdir(cache_root, "dirs") or {}) do
-            if d:match("^%d+$") and d ~= pid and not utils.file_info("/proc/" .. d) then
+            if d:match("^%d+$") and d ~= pid and not running(d) then
                 rm_tree(cache_root .. "/" .. d)
             end
         end
-        local tmp_dir = tmp_root:match("^(.*)/[^/]*$")
-        local base = tmp_root:match("([^/]*)$"):gsub("%d+%.yt$", "")
         for _, d in ipairs(utils.readdir(tmp_dir, "dirs") or {}) do
-            local other = d:match("^" .. base:gsub("%p", "%%%0") .. "(%d+)%.yt$")
-            if other and other ~= pid and not utils.file_info("/proc/" .. other) then
+            local other = d:match("^thumbfast(%d+)%.yt$")
+            if other and other ~= pid and not running(other) then
                 rm_tree(tmp_dir .. "/" .. d)
-                os.remove(tmp_dir .. "/" .. base .. other .. ".yt.lua")
+                os.remove(tmp_dir .. "/thumbfast" .. other .. ".yt.lua")
             end
         end
     end
@@ -579,13 +602,34 @@ end
         if not f then return false end
         f:write(text)
         f:close()
+        -- os.rename does not replace an existing file on Windows
+        if is_windows then os.remove(path) end
         return os.rename(path .. ".tmp", path)
     end
 
+    -- like subprocess() above: on macOS pass only PATH to child processes
+    local child_env = os_name == "darwin" and {"PATH=" .. (os.getenv("PATH") or "")} or nil
+
     local function mkdirs(...)
-        local args = {"mkdir", "-p"}
-        for _, d in ipairs({...}) do args[#args + 1] = d end
-        mp.command_native({name = "subprocess", playback_only = false, args = args})
+        if is_windows then
+            -- cmd's mkdir creates missing parent folders; no console window is shown
+            for _, d in ipairs({...}) do
+                mp.command_native({name = "subprocess", playback_only = false,
+                                   args = {"cmd", "/d", "/c", "mkdir", (d:gsub("/", "\\"))}})
+            end
+        else
+            local args = {"mkdir", "-p"}
+            for _, d in ipairs({...}) do args[#args + 1] = d end
+            mp.command_native({name = "subprocess", playback_only = false, args = args, env = child_env})
+        end
+    end
+
+    -- options for every helper mpv process
+    local function helper_flags(args)
+        if os_name == "darwin" and properties["macos-app-activation-policy"] then
+            args[#args + 1] = "--macos-app-activation-policy=accessory"   -- no Dock icons
+        end
+        return args
     end
 
     -- ------------------------------------------------------------ yt-dlp data
@@ -712,17 +756,20 @@ end
                 running = running + 1
                 local out = s.cache .. "/sheet-" .. k .. ".bgra"
                 local job
-                job = mp.command_native_async({name = "subprocess", playback_only = false,
-                    args = {options.mpv_path, "--no-config", "--really-quiet", "--no-terminal",
+                local args = helper_flags({mpv_path, "--no-config", "--really-quiet", "--no-terminal",
                             "--ytdl=no", "--load-scripts=no", "--no-audio", "--frames=1", vf,
-                            "--of=rawvideo", "--ovc=rawvideo", "--o=" .. out .. ".tmp",
-                            "--", sb.fragments[k].url}},
+                            "--of=rawvideo", "--ovc=rawvideo", "--o=" .. out .. ".tmp"})
+                args[#args + 1] = "--"
+                args[#args + 1] = sb.fragments[k].url
+                job = mp.command_native_async({name = "subprocess", playback_only = false,
+                    args = args, env = child_env},
                     function()
                         running = running - 1
                         s.sheet_jobs[job] = nil
                         if s.stopped then return end
                         local fi = utils.file_info(out .. ".tmp")
                         if fi and fi.size == expected then
+                            if is_windows then os.remove(out) end
                             os.rename(out .. ".tmp", out)
                             s.sheets_ready = (s.sheets_ready or 0) + 1
                             -- the cursor may be waiting on this sheet
@@ -757,7 +804,7 @@ end
         s.w, s.h = cur_w, cur_h
         os.remove(s.tmp .. "/request")
         local args = {
-            options.mpv_path, "--no-config", "--msg-level=all=no", "--really-quiet", "--no-terminal",
+            mpv_path, "--no-config", "--msg-level=all=no", "--really-quiet", "--no-terminal",
             "--idle", "--pause", "--keep-open=always", "--load-scripts=no", "--osc=no", "--ytdl=no",
             "--load-stats-overlay=no", "--load-console=no", "--load-auto-profiles=no",
             "--input-default-bindings=no", "--media-controls=no",
@@ -767,12 +814,17 @@ end
                 .. s.w .. ":h=" .. s.h .. ":x=-1:y=-1,format=bgra",
             "--start=" .. (mp.get_property_number("time-pos") or 0),
             "--script=" .. helper_path,
-            "--script-opts=thumbfast_yt-dir=" .. s.tmp .. ",thumbfast_yt-ppid=" .. pid,
+            -- one option per argument: paths may contain commas
+            "--script-opts-append=thumbfast_yt-dir=" .. s.tmp,
+            "--script-opts-append=thumbfast_yt-ppid=" .. pid,
+            "--script-opts-append=thumbfast_yt-alive=" .. alive_path,
         }
+        helper_flags(args)
         if s.sharp.user_agent then args[#args + 1] = "--user-agent=" .. s.sharp.user_agent end
         args[#args + 1] = "--"
         args[#args + 1] = s.sharp.url
-        s.proc = mp.command_native_async({name = "subprocess", args = args, playback_only = false},
+        s.proc = mp.command_native_async({name = "subprocess", args = args, playback_only = false,
+                                          env = child_env},
             function(_, res)
                 if st == s then
                     s.proc = nil
@@ -790,10 +842,11 @@ end
     end
 
     local function request(s, t)
+        -- start the process first: start_proc() removes an old request file
+        if not s.proc then start_proc(s) end
         s.seq = (s.seq or 0) + 1
         s.req_time, s.req_at = t, mp.get_time()
         write_atomic(s.tmp .. "/request", string.format("%d %.3f\n", s.seq, t))
-        if not s.proc then start_proc(s) end
     end
 
     local function poll()
@@ -828,11 +881,14 @@ end
         rm_tree(s.cache)
     end
 
+    local function heartbeat()
+        write_atomic(alive_path, tostring(os.time()))
+    end
+
     function yt.file_load(path, w, h)
         yt.stop()
         cur_w, cur_h = w, h
-        -- tested on Linux only; elsewhere stock thumbfast handles web videos as before
-        if not options.storyboard or os_name ~= "linux" then return end
+        if not options.storyboard then return end
         local data = read_ytdl_data(path)
         if not data then return end
         file_counter = file_counter + 1
@@ -841,6 +897,10 @@ end
                    cache = cache_root .. "/" .. pid .. "/" .. file_counter}
         st = s
         mkdirs(s.tmp, s.cache)
+        if not has_proc and not alive_timer then
+            heartbeat()
+            alive_timer = mp.add_periodic_timer(ALIVE_EVERY, heartbeat)
+        end
         mp.msg.verbose(string.format("YouTube thumbnails for %s: storyboard %s, sharp %s", s.id,
             s.sb and (s.sb.tw .. "x" .. s.sb.th) or "none", s.sharp and s.sharp.format_id or "none"))
         if s.sb then start_sheets(s) end
@@ -898,6 +958,8 @@ end
 
     function yt.shutdown()
         yt.stop()
+        if alive_timer then alive_timer:kill() end
+        os.remove(alive_path)
         os.remove(tmp_root)
         os.remove(cache_root .. "/" .. pid)
         os.remove(helper_path)

@@ -1,0 +1,66 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+
+      - name: Install psutil
+        run: python -m pip install psutil
+
+      - name: Install mpv (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mpv
+
+      - name: Install mpv (macOS, official mpv build)
+        if: runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          arch=$([ "$(uname -m)" = arm64 ] && echo arm || echo intel)
+          ver=$(sw_vers -productVersion | cut -d. -f1)
+          dir="$RUNNER_TEMP/mpv"
+          mkdir -p "$dir" && cd "$dir"
+          gh release download --repo mpv-player/mpv --pattern "mpv-v*-macos-${ver}-${arch}.zip" \
+            || gh release download --repo mpv-player/mpv --pattern "mpv-v*-macos-15-${arch}.zip"
+          unzip -q ./*.zip
+          for t in ./*.tar.gz; do [ -e "$t" ] && tar xzf "$t"; done
+          bin=$(find "$dir" -path '*mpv.app/Contents/MacOS/mpv' -type f | head -1)
+          echo "mpv binary: $bin"
+          dirname "$bin" >> "$GITHUB_PATH"
+
+      - name: Install mpv (Windows, shinchiro build)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $release = gh api repos/shinchiro/mpv-winbuild-cmake/releases/latest | ConvertFrom-Json
+          $asset = $release.assets | Where-Object { $_.name -match '^mpv-x86_64-\d{8}-git-[0-9a-f]+\.7z$' } | Select-Object -First 1
+          Write-Host "Downloading $($asset.name)"
+          Invoke-WebRequest $asset.browser_download_url -OutFile mpv.7z
+          7z x mpv.7z -o"$env:RUNNER_TEMP\mpv" | Out-Null
+          "$env:RUNNER_TEMP\mpv" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: mpv version
+        run: mpv --version
+
+      - name: Run tests (YouTube thumbnails)
+        run: python tests/run_tests.py
