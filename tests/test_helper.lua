@@ -1,10 +1,10 @@
 -- Test helper for the YouTube part of thumbfast (loaded by tests/run_tests.py).
 -- It plays the role of yt-dlp and of the UI (uosc):
 --   * on load: keeps the YouTube address as "path" but plays a local file and
---     puts fake yt-dlp JSON (local storyboard sheets + a local "720p" video)
---     into user-data/mpv/ytdl/json-subprocess-result, like ytdl_hook does;
---   * then asks thumbfast for thumbnails at two positions and checks that the
---     storyboard sheets and the sharp frames appear with the right sizes.
+--     puts fake yt-dlp JSON (local storyboard sheets) into
+--     user-data/mpv/ytdl/json-subprocess-result, like ytdl_hook does;
+--   * checks that the storyboard sheets are converted, then asks thumbfast for
+--     thumbnails at two positions (run_tests.py checks the tiles in the log).
 -- Results go to the JSON file named by THUMBFAST_TEST_RESULT.
 local utils = require "mp.utils"
 
@@ -41,13 +41,12 @@ mp.register_script_message("thumbfast-info", function(j) info = utils.parse_json
 local pid = tostring(utils.getpid())
 local is_windows = mp.get_property("platform") == "windows"
 local tmp_dir = is_windows and (os.getenv("TEMP") or os.getenv("TMP") or ".") or "/tmp"
-local tmp_root = tmp_dir .. "/thumbfast" .. pid .. ".yt"
 local cache_root = mp.command_native({"expand-path", "~~cache/thumbfast-storyboards"})
 if not (cache_root:match("^/") or cache_root:match("^%a:[/\\]") or cache_root:match("^[/\\][/\\]")) then
     cache_root = tmp_dir .. "/thumbfast-storyboards"
 end
 local cache_dir = cache_root .. "/" .. pid
-result.tmp_root, result.cache_dir = tmp_root, cache_dir
+result.cache_dir = cache_dir
 
 local function files(dir, pattern)
     local out = {}
@@ -76,13 +75,7 @@ end
 local function finish()
     result.finished = true
     save()
-    if mode == "crash" then
-        -- stay alive: run_tests.py kills this mpv to simulate a crash
-        result.waiting_for_kill = true
-        save()
-    else
-        mp.command("quit")
-    end
+    mp.command("quit")
 end
 
 local SHEET_SIZE = 800 * 450 * 4
@@ -92,8 +85,6 @@ mp.register_event("file-loaded", function()
     wait_for(5, function() return info and info.width and info.width > 0 and info end, function(i)
         step("thumbfast is active", i ~= nil and not i.disabled, i)
         if not i then return finish() end
-        -- the size can still change right after loading: always use the latest one
-        local function frame_size() return info.width * info.height * 4 end
         -- 1) storyboard sheets are converted right after loading
         wait_for(20, function()
             local ok = 0
@@ -104,24 +95,11 @@ mp.register_event("file-loaded", function()
         end, function(v, t)
             step("2 storyboard sheets converted", v == 2,
                  {seconds = t, files = files(cache_dir .. "/1", ".")})
-            -- 2) hover at 5 s: a sharp frame is made
+            -- 2) hover at 5 s (sheet 1), then at 15 s (sheet 2)
             mp.commandv("script-message-to", "thumbfast", "thumb", "5", "100", "100")
-            wait_for(20, function()
-                for _, f in ipairs(files(tmp_root .. "/1", "^frame%-1%.bgra$")) do
-                    if f.size == frame_size() then return true end
-                end
-            end, function(v1, t1)
-                step("sharp frame for the 1st position", v1 == true,
-                     {seconds = t1, expected_size = frame_size(), files = files(tmp_root .. "/1", ".")})
-                -- 3) hover at 15 s: the request file is replaced, a new frame follows
+            mp.add_timeout(0.5, function()
                 mp.commandv("script-message-to", "thumbfast", "thumb", "15", "120", "100")
-                wait_for(20, function()
-                    for _, f in ipairs(files(tmp_root .. "/1", "^frame%-2%.bgra$")) do
-                        if f.size == frame_size() then return true end
-                    end
-                end, function(v2, t2)
-                    step("sharp frame for the 2nd position", v2 == true,
-                         {seconds = t2, files = files(tmp_root .. "/1", ".")})
+                mp.add_timeout(0.5, function()
                     mp.commandv("script-message-to", "thumbfast", "clear")
                     finish()
                 end)
