@@ -1045,6 +1045,19 @@ local function spawn(time)
         table.insert(args, "--scripts="..client_script_path)
     end
 
+    -- fork: a YouTube video without storyboards opens as a long edl:// address
+    -- (yt-dlp puts the whole description in it). Windows refuses command lines
+    -- over 32767 characters, so pass it as an .edl file, which mpv reads the same way.
+    if os_name == "windows" and path:sub(1, 6) == "edl://" and #path > 8000 then
+        local edl_path = options.thumbnail .. ".edl"
+        local f = io.open(edl_path, "wb")
+        if f then
+            f:write("# mpv EDL v0\n", path:sub(7))
+            f:close()
+            path = edl_path
+        end
+    end
+
     table.insert(args, "--")
     table.insert(args, path)
 
@@ -1462,6 +1475,7 @@ local function shutdown()
     yt.shutdown() -- fork
     run("quit")
     remove_thumbnail_files()
+    os.remove(options.thumbnail .. ".edl") -- fork
     if os_name ~= "windows" then
         os.remove(options.socket)
         os.remove(options.socket..".run")
