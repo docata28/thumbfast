@@ -6,7 +6,7 @@ This is a fork of [po5/thumbfast](https://github.com/po5/thumbfast) with one add
 
 With stock thumbfast, every YouTube thumbnail means the hidden mpv instance seeking in the stream you're watching (often 4K) and decoding a frame, so it takes a while to appear.
 
-This fork shows YouTube's own storyboard instead: the small preview images youtube.com shows when you move over its seek bar. They are downloaded once when the video loads (about 1–2 MB per video, ready 1–2 s after loading), and hovering shows the matching tile instantly. Like on youtube.com, each tile covers a few seconds of the video (depending on its length), so moving fast over the bar is smooth and the picture doesn't change while you hold the cursor still.
+This fork shows YouTube's own storyboard instead: the small preview images youtube.com shows when you move over its seek bar. They are downloaded once when the video loads (about 1–2 MB per video, ready 1–2 s after loading), and hovering shows the matching tile instantly.
 
 It uses the yt-dlp output mpv already has (`user-data/mpv/ytdl/json-subprocess-result`), so yt-dlp is not run a second time. Storyboard sheets are converted by mpv itself, no curl or ffmpeg needed. The sheets are kept in mpv's cache folder (`~~cache/thumbfast-storyboards/`) and removed when mpv closes; files left by a crashed mpv are removed at the next start.
 
