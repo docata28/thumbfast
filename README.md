@@ -1,15 +1,14 @@
-# thumbfast – fork with instant YouTube thumbnails
+# thumbfast – fork with YouTube storyboard thumbnails
 
-This is a fork of [po5/thumbfast](https://github.com/po5/thumbfast) with one addition: much faster thumbnails for YouTube videos on Linux, Windows and macOS. Everything else is the same as upstream.
+This is a fork of [po5/thumbfast](https://github.com/po5/thumbfast) with one addition: instant thumbnails for YouTube videos that look and behave exactly like the ones on youtube.com, on Linux, Windows and macOS. Everything else is the same as upstream.
 
 ## What's different
 
-With stock thumbfast, every YouTube thumbnail means the hidden mpv instance seeking in the stream you're watching (often 4K) and decoding a frame, so it takes a while to appear. This fork does it in two steps:
+With stock thumbfast, every YouTube thumbnail means the hidden mpv instance seeking in the stream you're watching (often 4K) and decoding a frame, so it takes a while to appear.
 
-1. **Storyboard tile, right away.** YouTube's own preview images (the ones youtube.com shows on its seek bar) are downloaded once when the video loads, about 1–2 MB per video, ready 1–2 s after loading. Hovering shows the nearest tile instantly.
-2. **Sharp frame, ~0.3–0.6 s later.** The tile is replaced with the exact frame, decoded from a ~720p video-only format instead of the 4K stream.
+This fork shows YouTube's own storyboard instead: the small preview images youtube.com shows when you move over its seek bar. They are downloaded once when the video loads (about 1–2 MB per video, ready 1–2 s after loading), and hovering shows the matching tile instantly. Like on youtube.com, each tile covers a few seconds of the video (depending on its length), so moving fast over the bar is smooth and the picture doesn't change while you hold the cursor still.
 
-It uses the yt-dlp output mpv already has (`user-data/mpv/ytdl/json-subprocess-result`), so yt-dlp is not run a second time. Storyboard sheets are converted by mpv itself, no curl or ffmpeg needed. Temporary files go to mpv's cache folder (`~~cache/thumbfast-storyboards/`) and the system temp folder (`/tmp` or `%TEMP%`) and are removed when mpv closes.
+It uses the yt-dlp output mpv already has (`user-data/mpv/ytdl/json-subprocess-result`), so yt-dlp is not run a second time. Storyboard sheets are converted by mpv itself, no curl or ffmpeg needed. The sheets are kept in mpv's cache folder (`~~cache/thumbfast-storyboards/`) and removed when mpv closes; files left by a crashed mpv are removed at the next start.
 
 A side effect: it doesn't hit the "cannot create mpv subprocess" error that stock thumbfast gets on mpv 0.42 for videos with many dubbed audio tracks ([#154](https://github.com/po5/thumbfast/issues/154)).
 
