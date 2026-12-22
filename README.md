@@ -1,6 +1,6 @@
 # thumbfast – fork with instant YouTube thumbnails
 
-This is a fork of [po5/thumbfast](https://github.com/po5/thumbfast) with one addition: much faster thumbnails for YouTube videos on Linux. Everything else is the same as upstream.
+This is a fork of [po5/thumbfast](https://github.com/po5/thumbfast) with one addition: much faster thumbnails for YouTube videos on Linux, Windows and macOS. Everything else is the same as upstream.
 
 ## What's different
 
@@ -9,15 +9,15 @@ With stock thumbfast, every YouTube thumbnail means the hidden mpv instance seek
 1. **Storyboard tile, right away.** YouTube's own preview images (the ones youtube.com shows on its seek bar) are downloaded once when the video loads, about 1–2 MB per video, ready 1–2 s after loading. Hovering shows the nearest tile instantly.
 2. **Sharp frame, ~0.3–0.6 s later.** The tile is replaced with the exact frame, decoded from a ~720p video-only format instead of the 4K stream.
 
-It uses the yt-dlp output mpv already has (`user-data/mpv/ytdl/json-subprocess-result`), so yt-dlp is not run a second time. Storyboard sheets are converted by mpv itself, no curl or ffmpeg needed. Temporary files go to `~/.cache/mpv/thumbfast-storyboards/` and `/tmp/thumbfast<pid>.yt/` and are removed when mpv closes.
+It uses the yt-dlp output mpv already has (`user-data/mpv/ytdl/json-subprocess-result`), so yt-dlp is not run a second time. Storyboard sheets are converted by mpv itself, no curl or ffmpeg needed. Temporary files go to mpv's cache folder (`~~cache/thumbfast-storyboards/`) and the system temp folder (`/tmp` or `%TEMP%`) and are removed when mpv closes.
 
 A side effect: it doesn't hit the "cannot create mpv subprocess" error that stock thumbfast gets on mpv 0.42 for videos with many dubbed audio tracks ([#154](https://github.com/po5/thumbfast/issues/154)).
 
-Local files, live streams and other sites without storyboards work exactly like upstream.
+Local files, live streams and other sites without storyboards work exactly like upstream. One exception on Windows: stock thumbfast shows no thumbnails for YouTube videos without storyboards (mostly very old ones), because the address it passes to the hidden mpv is longer than a Windows command line allows. The fork passes such an address as a file instead.
 
 ## Requirements
 
-- Linux (on Windows and macOS the fork falls back to stock thumbfast)
+- Linux, Windows or macOS
 - mpv 0.42 or newer and yt-dlp
 - a UI with thumbfast support, e.g. [uosc](https://github.com/tomasklaen/uosc)
 
@@ -29,7 +29,7 @@ Same as upstream: put `thumbfast.lua` in your mpv `scripts` folder. To turn the 
 
 ## Status
 
-Experimental, tested on Arch-based Linux with uosc and mpv 0.42. Based on upstream commit [330d25f](https://github.com/po5/thumbfast/commit/330d25ff55c749046051370a2afe5cd045e8f9fe).
+Tested by hand with uosc on Linux (Manjaro, mpv 0.42), Windows 11 and macOS 15 (both in virtual machines). [Automated tests](tests/run_tests.py) run on all three systems on GitHub Actions. Based on upstream commit [330d25f](https://github.com/po5/thumbfast/commit/330d25ff55c749046051370a2afe5cd045e8f9fe).
 
 po5 is working on built-in support for web thumbnails in [#147](https://github.com/po5/thumbfast/pull/147). When that lands, this fork probably won't be needed. All credit for thumbfast goes to po5. License: MPL-2.0, same as the original.
 
